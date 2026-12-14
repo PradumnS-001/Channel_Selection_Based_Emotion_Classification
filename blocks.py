@@ -126,17 +126,17 @@ class MobileNetV2Block(nn.Module):
     
     def __init__(self, D:int, kernel:int,*args, **kwargs):
         super().__init__(*args, **kwargs)
-        
+        self.Dp = int(1.5*D)
         self.network = nn.Sequential(
             RMSTransposeNorm(D),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=D, out_channels=2*D, kernel_size=1),
-            RMSTransposeNorm(2*D),
+            nn.Conv1d(in_channels=D, out_channels=self.Dp, kernel_size=1),
+            RMSTransposeNorm(self.Dp),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=2*D, out_channels=2*D, kernel_size=kernel,padding=kernel // 2, padding_mode='reflect', groups=2*D),
-            RMSTransposeNorm(2*D),
+            nn.Conv1d(in_channels=self.Dp, out_channels=self.Dp, kernel_size=kernel,padding=kernel // 2, padding_mode='reflect', groups=self.Dp),
+            RMSTransposeNorm(self.Dp),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=2*D, out_channels=D, kernel_size=1)
+            nn.Conv1d(in_channels=self.Dp, out_channels=D, kernel_size=1)
         )
         
     def forward(self, x):
@@ -144,30 +144,33 @@ class MobileNetV2Block(nn.Module):
     
 class LocalCNN(nn.Module):
     
-    def __init__(self, electrodes:int, out_channels:int = 48, drop_p:float=0.1, use_mob_block:bool=True, *args, **kwargs):
+    def __init__(self, electrodes:int, out_channels:int = 32, drop_p:float=0.1, use_mob_block:bool=True, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.dim1 = 24
+        self.dim2 = int(1.5*self.dim1)
+        self.dim3 = 2*self.dim1
         self.cnn = nn.Sequential(
             
             nn.Conv1d(in_channels=electrodes,out_channels=8*electrodes,kernel_size=17, groups=electrodes),
             nn.LeakyReLU(negative_slope=0.1,inplace=True),
-            nn.Conv1d(in_channels=8*electrodes, out_channels=32,kernel_size=1),
-            MobileNetV2Block(32, 5)if use_mob_block else nn.Identity(),
+            nn.Conv1d(in_channels=8*electrodes, out_channels=self.dim1,kernel_size=1),
+            MobileNetV2Block(self.dim1, 5)if use_mob_block else nn.Identity(),
             
-            RMSTransposeNorm(32),
+            RMSTransposeNorm(self.dim1),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=32, out_channels=48, kernel_size=5, stride=4),
+            nn.Conv1d(in_channels=self.dim1, out_channels=self.dim2, kernel_size=5, stride=4),
             nn.Dropout1d(drop_p),
-            MobileNetV2Block(48, 5)if use_mob_block else nn.Identity(),
+            MobileNetV2Block(self.dim2, 5)if use_mob_block else nn.Identity(),
             
-            RMSTransposeNorm(48),
+            RMSTransposeNorm(self.dim2),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=48, out_channels=64, kernel_size=5, stride=4),
+            nn.Conv1d(in_channels=self.dim2, out_channels=self.dim3, kernel_size=5, stride=4),
             nn.Dropout1d(drop_p),
-            MobileNetV2Block(64, 5)if use_mob_block else nn.Identity(),
+            MobileNetV2Block(self.dim3, 5)if use_mob_block else nn.Identity(),
             
-            RMSTransposeNorm(64),
+            RMSTransposeNorm(self.dim3),
             nn.LeakyReLU(negative_slope=0.1, inplace=True),
-            nn.Conv1d(in_channels=64, out_channels=out_channels, kernel_size=5, stride=4)
+            nn.Conv1d(in_channels=self.dim3, out_channels=out_channels, kernel_size=5, stride=4)
         )
         
     def forward(self, x): return self.cnn(x)
@@ -175,7 +178,7 @@ class LocalCNN(nn.Module):
 class convTransEnc(nn.Module):
     """Expects x to be ...C,L and b to be ...,C,L"""
     
-    def __init__(self, in_dim:int, out_dim:int, mdim:int = 48, register_count:int = 6, use_mob_block:bool=True, subtract_baseline = 'gate', p_drop:float=0.1,*args, **kwargs):
+    def __init__(self, in_dim:int, out_dim:int, mdim:int = 32, register_count:int = 6, use_mob_block:bool=True, subtract_baseline = 'gate', p_drop:float=0.1,*args, **kwargs):
         
         super().__init__(*args, **kwargs)
         self.mdim = mdim
@@ -188,16 +191,15 @@ class convTransEnc(nn.Module):
             
         self.local_cnn = LocalCNN(out_channels=mdim, electrodes=in_dim, use_mob_block=use_mob_block, drop_p=p_drop)
         self.t1 = Transformer(model_dim=mdim, register_count = register_count, drop_p=p_drop)
-        self.t2 = Transformer(model_dim=mdim, register_count = register_count, drop_p=p_drop)
-        self.t3 = Transformer(model_dim=mdim, register_count = register_count, drop_p=p_drop)
         
         self.register_tokens = nn.Parameter(0.1 * torch.randn(1,register_count,mdim))
         self.register_count = register_count
+        self.hwdim = int(1.5*mdim)
         self.learnable_weight = nn.Sequential(
-            nn.Linear(mdim, 2*mdim),
-            nn.RMSNorm(2*mdim),
+            nn.Linear(mdim, self.hwdim),
+            nn.RMSNorm(self.hwdim),
             nn.LeakyReLU(negative_slope=0.1),
-            nn.Linear(2*mdim, mdim)
+            nn.Linear(self.hwdim, mdim)
         )
         self.V = nn.Linear(mdim,mdim)
         self.head = nn.Sequential(
@@ -205,15 +207,128 @@ class convTransEnc(nn.Module):
             nn.Linear(mdim,out_dim),
         )
         
+    def encode(self, x: torch.Tensor, b: torch.Tensor = None) -> torch.Tensor:
+        g = self.local_cnn(x).mT
+        if self.subtract_baseline and self.subtract_baseline != "none" and b is not None:
+            bmean = self.local_cnn(b).mean(dim=-1, keepdim=True).mT
+            g = g - (
+                self.gamma * torch.sigmoid(self.Wm(g) + self.Wb(bmean)) * bmean
+                if self.subtract_baseline == "gate"
+                else bmean
+            )
+
+        register_tokens = self.register_tokens.expand(*g.shape[:-2], -1, -1)
+        g = torch.cat([g, register_tokens], dim=-2)
+        g = self.t1(self.t1(self.t1(g)))
+        if self.register_count > 0:
+            g = g[..., :-self.register_count, :]
+        return (torch.softmax(self.learnable_weight(g), dim=-2) * self.V(g)).sum(dim=-2)
+        
     def forward(self,x:torch.Tensor, b:torch.Tensor=None):
         
-        g = self.local_cnn(x).mT
-        if self.subtract_baseline and self.subtract_baseline != 'none' and b is not None:
-            bmean = self.local_cnn(b).mean(dim=-1, keepdim=True).mT
-            g = g - (self.gamma * torch.sigmoid(self.Wm(g) + self.Wb(bmean)) * bmean if self.subtract_baseline == 'gate' else bmean)
-            
-        register_tokens = self.register_tokens.expand(*g.shape[:-2], -1, -1)
-        g = torch.cat([g,register_tokens],dim=-2)
-        g = self.t3(self.t2(self.t1(g)))
-        if self.register_count > 0: g = g[...,:-self.register_count,:]
-        return self.head((torch.softmax(self.learnable_weight(g), dim=-2) * self.V(g)).sum(dim=-2))
+        return self.head(self.encode(x=x,b=b))
+    
+class GumbelChannelSelector(nn.Module):
+    """
+    Plug-and-play Gumbel-Softmax (Concrete) EEG channel selector.
+    Maps (..., in_channels, L) -> (..., out_channels, L).
+    If baseline `b` is passed, applies the exact same selection matrix to both `x` and `b`.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 32,
+        out_channels: int = 12,
+        tau_start: float = 3.0,
+        tau_end: float = 0.1,
+        hard: bool = False,
+        per_sample_noise: bool = True,
+        init_std: float = 0.01,
+    ):
+        super().__init__()
+        if not (1 <= out_channels <= in_channels):
+            raise ValueError(
+                f"Expected 1 <= out_channels <= in_channels, got {out_channels} vs {in_channels}."
+            )
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.tau_start = float(tau_start)
+        self.tau_end = float(tau_end)
+        self.tau = float(tau_start)          # Python float so ModelEMA does not average it
+        self.hard = bool(hard)
+        self.per_sample_noise = bool(per_sample_noise)
+
+        # K learnable categorical distributions over the C input electrodes
+        self.logits = nn.Parameter(torch.randn(out_channels, in_channels) * init_std)
+
+    def set_temperature(self, tau: float) -> None:
+        self.tau = max(float(tau), 1e-4)
+
+    def anneal_temperature(self, epoch: int, total_epochs: int) -> float:
+        """Exponential decay from tau_start -> tau_end across [0, total_epochs - 1]."""
+        if total_epochs <= 1:
+            self.tau = self.tau_end
+        else:
+            frac = min(max(epoch / float(total_epochs - 1), 0.0), 1.0)
+            self.tau = self.tau_start * ((self.tau_end / self.tau_start) ** frac)
+        return self.tau
+
+    def _selection_matrix(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            if self.per_sample_noise and x.ndim >= 3:
+                logits = self.logits.expand(*x.shape[:-2], self.out_channels, self.in_channels)
+            else:
+                logits = self.logits
+            return F.gumbel_softmax(logits, tau=self.tau, hard=self.hard, dim=-1).to(dtype=x.dtype)
+
+        # Deterministic discrete selection at eval/test time (no noise)
+        idx = self.get_selected_indices(unique=False)
+        return F.one_hot(idx, num_classes=self.in_channels).to(device=x.device, dtype=x.dtype)
+
+    def forward(
+        self, x: torch.Tensor, b: torch.Tensor | None = None
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        w = self._selection_matrix(x)
+        x_sel = torch.matmul(w, x)
+        if b is None:
+            return x_sel
+        b_sel = torch.matmul(w, b)
+        return x_sel, b_sel
+
+    def duplicate_penalty(self) -> torch.Tensor:
+        """
+        Quadratic non-duplication regularizer:
+          Zero while slots explore uniformly (expected usage <= 1);
+          activates only when multiple slots crowd onto the same electrode.
+        """
+        probs = F.softmax(self.logits, dim=-1)      # (K, C)
+        expected_usage = probs.sum(dim=0)           # (C,)
+        return F.relu(expected_usage - 1.0).pow(2).sum()
+
+    @torch.no_grad()
+    def get_selected_indices(self, unique: bool = True) -> torch.Tensor:
+        """
+        Return the K selected input channel indices.
+          - unique=False: raw argmax per slot (matches eval forward pass).
+          - unique=True:  greedy max-probability assignment without replacement.
+        """
+        if not unique:
+            return self.logits.argmax(dim=-1)
+
+        probs = F.softmax(self.logits, dim=-1)
+        chosen = torch.empty(self.out_channels, dtype=torch.long, device=self.logits.device)
+        used_slots, used_ch = set(), set()
+        for flat_idx in torch.argsort(probs.reshape(-1), descending=True).tolist():
+            slot, ch = divmod(flat_idx, self.in_channels)
+            if slot not in used_slots and ch not in used_ch:
+                chosen[slot] = ch
+                used_slots.add(slot)
+                used_ch.add(ch)
+                if len(used_slots) == self.out_channels:
+                    break
+        return chosen
+
+    @torch.no_grad()
+    def duplicate_count(self) -> int:
+        raw_idx = self.logits.argmax(dim=-1)
+        return int(self.out_channels - raw_idx.unique().numel())

@@ -9,6 +9,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Un
 
 import numpy as np
 import torch
+from scipy import signal as sp_signal
 
 
 # =============================================================================
@@ -121,6 +122,55 @@ def binarize_labels(
     binary = np.full(vals.shape, -1, dtype=np.int64)
     binary[valid_mask] = (vals[valid_mask] > threshold).astype(np.int64)
     return binary, valid_mask
+
+
+# =============================================================================
+# Zero-Phase Butterworth Filtering (Numerically Stable SOS)
+# =============================================================================
+def butterworth_filter(
+    x: np.ndarray,
+    fs: float,
+    low_hz: Optional[float] = None,
+    high_hz: Optional[float] = None,
+    order: int = 8,
+) -> np.ndarray:
+    """
+    Apply a zero-phase Butterworth filter along the last axis using second-order
+    sections (`sosfiltfilt`), which remains numerically stable at high orders (e.g. 8th).
+
+    Supports:
+      - bandpass: `low_hz=lo, high_hz=hi`
+      - lowpass:  `low_hz=None, high_hz=cutoff`
+      - highpass: `low_hz=cutoff, high_hz=None`
+    """
+    if low_hz is None and high_hz is None:
+        return np.asarray(x)
+
+    nyq = 0.5 * float(fs)
+    if low_hz is not None and high_hz is not None:
+        if not (0.0 < low_hz < high_hz < nyq):
+            raise ValueError(
+                f"Bandpass cutoffs ({low_hz}, {high_hz}) must satisfy 0 < low < high < {nyq}."
+            )
+        wn: Union[float, List[float]] = [float(low_hz), float(high_hz)]
+        btype = "bandpass"
+    elif high_hz is not None:
+        if not (0.0 < high_hz < nyq):
+            raise ValueError(f"Lowpass cutoff {high_hz} must satisfy 0 < high < {nyq}.")
+        wn = float(high_hz)
+        btype = "lowpass"
+    else:
+        assert low_hz is not None
+        if not (0.0 < low_hz < nyq):
+            raise ValueError(f"Highpass cutoff {low_hz} must satisfy 0 < low < {nyq}.")
+        wn = float(low_hz)
+        btype = "highpass"
+
+    arr = np.asarray(x)
+    orig_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float32
+    sos = sp_signal.butter(int(order), wn, btype=btype, fs=float(fs), output="sos")
+    filtered = sp_signal.sosfiltfilt(sos, arr.astype(np.float64, copy=False), axis=-1)
+    return filtered.astype(orig_dtype, copy=False)
 
 
 # =============================================================================
@@ -308,124 +358,150 @@ def shannon_entropy(
     return out.reshape(orig_shape)
 
 
-def compute_en_scores(
+def compute_weighted_baseline_stats(
     trials: np.ndarray,
-    bins: int = 64,
-    clip_percentile: Optional[float] = None,
-) -> np.ndarray:
+    baselines: np.ndarray,
+    fs: float,
+    window_sec: float = 1.0,
+    bins: int = 16,
+    temperature: float = 1.0,
+    clip_percentile: Optional[float] = 1.0,
+    eps: float = 1e-12,
+    weight_method: str = "tanh",
+    stride_sec: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Unsupervised Shannon Entropy (En) score per channel: mean entropy across trials.
-    trials: (N, C, T) -> returns (C,).
+    Compute per-trial weighted baseline-subtracted entropy statistics:
+      1. Slice baseline into `window_sec` windows at `stride_sec` intervals
+         and average their entropies -> H_base_avg(n, c).
+      2. Slice trial into `window_sec` windows at `stride_sec` intervals -> H_w(n, c).
+      3. Deviation: delta_H_w = H_w - H_base_avg.
+      4. Window weights use either tanh or softmax over |delta_H_w| / temperature.
+      5. Total weight: W_{n,c} = sum_w(w_w).
+         Trial score:  D_{n,c} = sum_w(w_w * delta_H_w) / (W_{n,c} + eps).
+         Within-trial weighted variance:
+                       V_{n,c} = sum_w(w_w * (delta_H_w - D_{n,c})^2) / (W_{n,c} + eps).
+
+    Returns:
+        trial_delta:  (N, C)
+        trial_var:    (N, C)
+        trial_weight: (N, C)
     """
-    ent = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)  # (N, C)
-    return ent.mean(axis=0)
+    t_len = trials.shape[-1]
+    b_len = baselines.shape[-1]
+    win_len = int(round(window_sec * fs))
+    if win_len < 1:
+        raise ValueError(f"window_sec={window_sec}s with fs={fs}Hz gives win_len < 1.")
+    if stride_sec is None:
+        stride_sec = window_sec
+    stride_len = int(round(stride_sec * fs))
+    if stride_len < 1:
+        raise ValueError(f"stride_sec={stride_sec}s with fs={fs}Hz gives stride_len < 1.")
+
+    n_wins = 1 + (t_len - win_len) // stride_len
+    n_base_wins = 1 + (b_len - win_len) // stride_len
+    if n_wins < 1 or n_base_wins < 1:
+        raise ValueError(
+            f"window_sec={window_sec}s exceeds trial ({t_len / fs:.2f}s) "
+            f"or baseline ({b_len / fs:.2f}s) length."
+        )
+
+    trial_windows = np.lib.stride_tricks.sliding_window_view(trials, win_len, axis=-1)[
+        :, :, : n_wins * stride_len : stride_len, :
+    ]
+    base_windows = np.lib.stride_tricks.sliding_window_view(baselines, win_len, axis=-1)[
+        :, :, : n_base_wins * stride_len : stride_len, :
+    ]
+
+    h_win = shannon_entropy(trial_windows, bins=bins, clip_percentile=clip_percentile)  # (N, C, W)
+    h_base = shannon_entropy(
+        base_windows, bins=bins, clip_percentile=clip_percentile
+    ).mean(axis=-1)  # (N, C)
+
+    delta_h = h_win - h_base[:, :, None]  # (N, C, W)
+
+    scaled_delta = np.abs(delta_h) / max(temperature, 1e-6)
+    method = weight_method.lower()
+    if method == "tanh":
+        weights = np.tanh(scaled_delta)
+    elif method == "softmax":
+        shifted = scaled_delta - np.max(scaled_delta, axis=-1, keepdims=True)
+        exp_scores = np.exp(shifted)
+        weights = exp_scores / np.sum(exp_scores, axis=-1, keepdims=True)
+    else:
+        raise ValueError(
+            f"Unknown weight_method '{weight_method}'. Choose 'tanh' or 'softmax'."
+        )
+    trial_weight = np.sum(weights, axis=-1)  # (N, C)
+    trial_delta = np.sum(weights * delta_h, axis=-1) / (trial_weight + eps)  # (N, C)
+    trial_var = (
+        np.sum(weights * (delta_h - trial_delta[:, :, None]) ** 2, axis=-1)
+        / (trial_weight + eps)
+    )  # (N, C)
+
+    return trial_delta, trial_var, trial_weight
 
 
-def compute_end_scores(
+def compute_channel_selection_features(
     trials: np.ndarray,
-    labels: np.ndarray,
-    bins: int = 64,
-    clip_percentile: Optional[float] = None,
-) -> np.ndarray:
+    baselines: np.ndarray,
+    fs: float,
+    entropy_bins: int = 64,
+    window_entropy_bins: int = 16,
+    clip_percentile: Optional[float] = 1.0,
+    end_window_sec: float = 1.0,
+    end_temp: float = 1.0,
+    eps: float = 1e-12,
+    end_weight_method: str = "tanh",
+    end_stride_sec: Optional[float] = None,
+) -> Dict[str, np.ndarray]:
     """
-    Classical Entropy Difference (EnD) per channel:
-      - Binary: |mean(H | y=1) - mean(H | y=0)|
-      - Multi-class: mean pairwise absolute difference of class-mean entropies.
-    trials: (N, C, T), labels: (N,) -> returns (C,).
+    Compute all label-agnostic per-trial entropy features for a batch of trials once:
+      - full_entropy: (N, C) full-trial Shannon entropy (used by En, EnD, Fisher)
+      - trial_delta:  (N, C) weighted mean delta-H (used by WEnD, WFisher)
+      - trial_var:    (N, C) weighted within-trial variance (used by WFisher)
+      - trial_weight: (N, C) total window weight
     """
+    full_entropy = shannon_entropy(
+        trials, bins=entropy_bins, clip_percentile=clip_percentile
+    )
+    trial_delta, trial_var, trial_weight = compute_weighted_baseline_stats(
+        trials=trials,
+        baselines=baselines,
+        fs=fs,
+        window_sec=end_window_sec,
+        bins=window_entropy_bins,
+        temperature=end_temp,
+        weight_method=end_weight_method,
+        clip_percentile=clip_percentile,
+        eps=eps,
+        stride_sec=end_stride_sec,
+    )
+    return {
+        "full_entropy": full_entropy,
+        "trial_delta": trial_delta,
+        "trial_var": trial_var,
+        "trial_weight": trial_weight,
+    }
+
+
+# =============================================================================
+# Fast Scoring Helpers Operating Directly on Precomputed (N, C) Feature Arrays
+# =============================================================================
+def compute_en_scores_from_entropy(ent: np.ndarray) -> np.ndarray:
+    """Unsupervised En score per channel from precomputed trial entropies (N, C)."""
+    return np.asarray(ent, dtype=np.float64).mean(axis=0)
+
+
+def compute_end_scores_from_entropy(ent: np.ndarray, labels: np.ndarray) -> np.ndarray:
+    """Classical EnD score per channel from precomputed trial entropies (N, C)."""
+    ent = np.asarray(ent, dtype=np.float64)
     labels = np.asarray(labels)
     classes = np.unique(labels)
     if len(classes) < 2:
         raise ValueError("EnD requires at least 2 distinct classes in labels.")
 
-    ent = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)  # (N, C)
     class_means = [ent[labels == c].mean(axis=0) for c in classes]
-
-    if len(classes) == 2:
-        return np.abs(class_means[1] - class_means[0])
-
-    diffs = [
-        np.abs(class_means[i] - class_means[j])
-        for i in range(len(classes))
-        for j in range(i + 1, len(classes))
-    ]
-    return np.mean(diffs, axis=0)
-
-def compute_weighted_baseline_delta_h(
-    trials: np.ndarray,
-    baselines: np.ndarray,
-    fs: float,
-    window_sec: float = 2.0,
-    bins: int = 32,
-    temperature: float = 1.0,
-    clip_z: float = 3.0,
-    clip_percentile: Optional[float] = None,
-) -> np.ndarray:
-    """Return per-trial deviation-weighted baseline-subtracted entropy (N, C)."""
-    n_trials, n_ch, t_len = trials.shape
-    win_len = int(round(window_sec * fs))
-    n_wins = t_len // win_len
-    if n_wins < 1:
-        raise ValueError(f"window_sec={window_sec}s exceeds trial length {t_len / fs:.2f}s.")
-
-    trimmed = trials[:, :, : n_wins * win_len].reshape(n_trials, n_ch, n_wins, win_len)
-    h_win = shannon_entropy(trimmed, bins=bins, clip_percentile=clip_percentile)
-    h_base = shannon_entropy(baselines, bins=bins, clip_percentile=clip_percentile)
-    delta_h = h_win - h_base[:, :, None]
-
-    mag = np.clip(np.abs(delta_h), 0.0, clip_z) / max(temperature, 1e-6)
-    mag = mag - mag.max(axis=-1, keepdims=True)
-    weights = np.exp(mag)
-    weights /= weights.sum(axis=-1, keepdims=True) + 1e-12
-    return np.sum(weights * delta_h, axis=-1)  # (N, C)
-
-
-def compute_weighted_baseline_end_scores(
-    trials: np.ndarray,
-    baselines: np.ndarray,
-    labels: np.ndarray,
-    fs: float,
-    window_sec: float = 2.0,
-    bins: int = 32,
-    temperature: float = 1.0,
-    clip_z: float = 3.0,
-    clip_percentile: Optional[float] = None,
-) -> np.ndarray:
-    """
-    Deviation-Weighted Baseline-Subtracted EnD:
-      1. Compute baseline entropy H_base(n, c).
-      2. Slice trial into non-overlapping `window_sec` windows -> H_t(n, c).
-      3. Deviation delta_H_t = H_t - H_base.
-      4. Softmax weights across time on clipped |delta_H_t| / temperature.
-      5. Trial score = sum_t(w_t * delta_H_t); EnD = class mean difference.
-    """
-    labels = np.asarray(labels)
-    classes = np.unique(labels)
-    if len(classes) < 2:
-        raise ValueError("Weighted EnD requires at least 2 distinct classes.")
-
-    n_trials, n_ch, t_len = trials.shape
-    win_len = int(round(window_sec * fs))
-    n_wins = t_len // win_len
-    if n_wins < 1:
-        raise ValueError(f"window_sec={window_sec}s exceeds trial length {t_len / fs:.2f}s.")
-
-    # Truncate remainder and reshape into (N, C, n_wins, win_len)
-    trimmed = trials[:, :, : n_wins * win_len].reshape(n_trials, n_ch, n_wins, win_len)
-    h_win = shannon_entropy(trimmed, bins=bins, clip_percentile=clip_percentile)     # (N, C, W)
-    h_base = shannon_entropy(baselines, bins=bins, clip_percentile=clip_percentile)  # (N, C)
-
-    delta_h = h_win - h_base[:, :, None]  # (N, C, W)
-
-    # Clipped softmax attention over time to focus on emotional peaks without artifact blow-up
-    mag = np.clip(np.abs(delta_h), 0.0, clip_z) / max(temperature, 1e-6)
-    mag = mag - mag.max(axis=-1, keepdims=True)
-    weights = np.exp(mag)
-    weights /= weights.sum(axis=-1, keepdims=True) + 1e-12
-
-    trial_delta = np.sum(weights * delta_h, axis=-1)  # (N, C)
-    class_means = [trial_delta[labels == c].mean(axis=0) for c in classes]
-
     if len(classes) == 2:
         return np.abs(class_means[1] - class_means[0])
 
@@ -437,30 +513,17 @@ def compute_weighted_baseline_end_scores(
     return np.mean(diffs, axis=0)
 
 
-def compute_fisher_scores(
-    trials: np.ndarray,
+def compute_fisher_scores_from_features(
+    feats: np.ndarray,
     labels: np.ndarray,
-    feature_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
-    bins: int = 64,
-    clip_percentile: Optional[float] = None,
     eps: float = 1e-12,
 ) -> np.ndarray:
-    """
-    Fisher Discriminant Ratio per channel:
-      - Binary: (mu_1 - mu_0)^2 / (var_1 + var_0 + eps)
-      - Multi-class: between-class variance / within-class variance.
-    Defaults to Shannon entropy as the channel scalar feature (variance-normalized EnD),
-    or accepts any custom `feature_fn(trials) -> (N, C)`.
-    """
+    """Standard (unweighted) Fisher Discriminant Ratio from precomputed (N, C) features."""
+    feats = np.asarray(feats, dtype=np.float64)
     labels = np.asarray(labels)
     classes = np.unique(labels)
     if len(classes) < 2:
         raise ValueError("Fisher score requires at least 2 distinct classes.")
-
-    if feature_fn is None:
-        feats = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)
-    else:
-        feats = np.asarray(feature_fn(trials), dtype=np.float64)
 
     if len(classes) == 2:
         f0 = feats[labels == classes[0]]
@@ -480,8 +543,182 @@ def compute_fisher_scores(
     return between / (within + eps)
 
 
+def compute_weighted_end_scores_from_stats(
+    trial_delta: np.ndarray,
+    labels: np.ndarray,
+) -> np.ndarray:
+    """Weighted baseline-subtracted EnD (WEnD) from precomputed trial deltas."""
+    trial_delta = np.asarray(trial_delta, dtype=np.float64)
+    labels = np.asarray(labels)
+    classes = np.unique(labels)
+    if len(classes) < 2:
+        raise ValueError("Weighted EnD requires at least 2 distinct classes.")
+
+    class_means = [trial_delta[labels == c].mean(axis=0) for c in classes]
+
+    if len(classes) == 2:
+        return np.abs(class_means[1] - class_means[0])
+
+    diffs = [
+        np.abs(class_means[i] - class_means[j])
+        for i in range(len(classes))
+        for j in range(i + 1, len(classes))
+    ]
+    return np.mean(diffs, axis=0)
+
+
+def compute_weighted_fisher_scores_from_stats(
+    trial_delta: np.ndarray,
+    trial_var: np.ndarray,
+    trial_weight: np.ndarray,
+    labels: np.ndarray,
+    use_within_trial_var: bool = True,
+    eps: float = 1e-12,
+) -> np.ndarray:
+    """Weighted baseline-subtracted Fisher (WFisher) from per-trial (D, V) stats.
+
+    `trial_weight` is accepted for compatibility with the shared feature tuple but
+    intentionally does not weight trials across classes.
+    """
+    trial_delta = np.asarray(trial_delta, dtype=np.float64)
+    trial_var = np.asarray(trial_var, dtype=np.float64)
+    _ = trial_weight
+    labels = np.asarray(labels)
+    classes = np.unique(labels)
+    if len(classes) < 2:
+        raise ValueError("Weighted Fisher requires at least 2 distinct classes.")
+
+    class_stats = []
+    for c in classes:
+        mask = labels == c
+        d_k = trial_delta[mask]
+        v_k = trial_var[mask]
+        n_k = int(np.sum(mask))
+        mu_k = d_k.mean(axis=0)
+        var_between = d_k.var(axis=0)
+        var_within = v_k.mean(axis=0) if use_within_trial_var else 0.0
+        class_stats.append((n_k, mu_k, var_between + var_within))
+
+    if len(classes) == 2:
+        _, mu0, var0 = class_stats[0]
+        _, mu1, var1 = class_stats[1]
+        return (mu1 - mu0) ** 2 / (var1 + var0 + eps)
+
+    total_n = sum(st[0] for st in class_stats)
+    grand_mu = sum(st[0] * st[1] for st in class_stats) / total_n
+    between = sum(st[0] * (st[1] - grand_mu) ** 2 for st in class_stats)
+    within = sum(st[0] * st[2] for st in class_stats)
+    return between / (within + eps)
+
+
 # =============================================================================
-# Ranking & Unified Channel-Selection Orchestrator
+# Standalone Waveform-Level Scorers (Backward-Compatible Wrappers)
+# =============================================================================
+def compute_en_scores(
+    trials: np.ndarray,
+    bins: int = 64,
+    clip_percentile: Optional[float] = None,
+) -> np.ndarray:
+    """Unsupervised Shannon Entropy (En) score per channel from raw waveforms (N, C, T)."""
+    ent = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)
+    return compute_en_scores_from_entropy(ent)
+
+
+def compute_end_scores(
+    trials: np.ndarray,
+    labels: np.ndarray,
+    bins: int = 64,
+    clip_percentile: Optional[float] = None,
+) -> np.ndarray:
+    """Classical Entropy Difference (EnD) per channel from raw waveforms (N, C, T)."""
+    ent = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)
+    return compute_end_scores_from_entropy(ent, labels)
+
+
+def compute_weighted_baseline_end_scores(
+    trials: np.ndarray,
+    baselines: np.ndarray,
+    labels: np.ndarray,
+    fs: float,
+    window_sec: float = 1.0,
+    bins: int = 16,
+    temperature: float = 1.0,
+    clip_percentile: Optional[float] = 1.0,
+    eps: float = 1e-12,
+    weight_method: str = "tanh",
+    stride_sec: Optional[float] = None,
+) -> np.ndarray:
+    """Weighted baseline-subtracted EnD (WEnD) from waveforms."""
+    trial_delta, _, _ = compute_weighted_baseline_stats(
+        trials=trials,
+        baselines=baselines,
+        fs=fs,
+        window_sec=window_sec,
+        bins=bins,
+        temperature=temperature,
+        weight_method=weight_method,
+        clip_percentile=clip_percentile,
+        eps=eps,
+        stride_sec=stride_sec,
+    )
+    return compute_weighted_end_scores_from_stats(trial_delta, labels)
+
+
+def compute_weighted_baseline_fisher_scores(
+    trials: np.ndarray,
+    baselines: np.ndarray,
+    labels: np.ndarray,
+    fs: float,
+    window_sec: float = 1.0,
+    bins: int = 16,
+    temperature: float = 1.0,
+    clip_percentile: Optional[float] = 1.0,
+    use_within_trial_var: bool = True,
+    eps: float = 1e-12,
+    weight_method: str = "tanh",
+    stride_sec: Optional[float] = None,
+) -> np.ndarray:
+    """Weighted baseline-subtracted Fisher ratio (WFisher) from waveforms."""
+    trial_delta, trial_var, trial_weight = compute_weighted_baseline_stats(
+        trials=trials,
+        baselines=baselines,
+        fs=fs,
+        window_sec=window_sec,
+        bins=bins,
+        temperature=temperature,
+        weight_method=weight_method,
+        clip_percentile=clip_percentile,
+        eps=eps,
+        stride_sec=stride_sec,
+    )
+    return compute_weighted_fisher_scores_from_stats(
+        trial_delta,
+        trial_var,
+        trial_weight,
+        labels,
+        use_within_trial_var=use_within_trial_var,
+        eps=eps,
+    )
+
+
+def compute_fisher_scores(
+    trials: np.ndarray,
+    labels: np.ndarray,
+    feature_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    bins: int = 64,
+    clip_percentile: Optional[float] = None,
+    eps: float = 1e-12,
+) -> np.ndarray:
+    """Standard (unweighted) Fisher Discriminant Ratio per channel from waveforms."""
+    if feature_fn is None:
+        feats = shannon_entropy(trials, bins=bins, clip_percentile=clip_percentile)
+    else:
+        feats = np.asarray(feature_fn(trials), dtype=np.float64)
+    return compute_fisher_scores_from_features(feats, labels, eps=eps)
+
+
+# =============================================================================
+# Ranking & Unified Channel-Selection Orchestrators (Shared-Compute)
 # =============================================================================
 def rank_channels(
     scores: np.ndarray,
@@ -507,74 +744,113 @@ def rank_channels(
     }
 
 
-def run_channel_selection(
-    trials: np.ndarray,
+def run_channel_selection_from_precomputed(
     labels: np.ndarray,
-    selectors: Iterable[str] = ("en", "end", "end_weighted", "fisher"),
-    baselines: Optional[np.ndarray] = None,
-    fs: Optional[float] = None,
+    selectors: Iterable[str] = ("en", "end", "end_weighted", "fisher", "fisher_weighted"),
+    full_entropy: Optional[np.ndarray] = None,
+    weighted_stats: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     channel_names: Optional[Sequence[str]] = None,
     top_k: Optional[int] = None,
-    entropy_bins: int = 64,
-    window_entropy_bins: int = 32,
-    clip_percentile: Optional[float] = None,
-    end_window_sec: float = 2.0,
-    end_temp: float = 1.0,
-    end_clip_z: float = 3.0,
+    use_within_trial_var: bool = True,
 ) -> Dict[str, Dict]:
     """
-    Run all requested dataset-agnostic channel selectors on training data.
+    Score and rank channels directly from precomputed per-trial arrays:
+      - `full_entropy`: (N, C)
+      - `weighted_stats`: tuple `(trial_delta, trial_var, trial_weight)` each (N, C)
+    Runs in microseconds per split/target/label_mode.
     """
     results: Dict[str, Dict] = {}
     for method in selectors:
         m = method.lower()
         if m == "en":
-            scores = compute_en_scores(
-                trials, bins=entropy_bins, clip_percentile=clip_percentile
-            )
+            if full_entropy is None:
+                raise ValueError("`en` requires `full_entropy`.")
+            scores = compute_en_scores_from_entropy(full_entropy)
         elif m == "end":
-            scores = compute_end_scores(
-                trials, labels, bins=entropy_bins, clip_percentile=clip_percentile
-            )
-        elif m == "end_weighted":
-            if baselines is None or fs is None:
-                raise ValueError("`end_weighted` requires `baselines` and `fs`.")
-            scores = compute_weighted_baseline_end_scores(
-                trials=trials,
-                baselines=baselines,
-                labels=labels,
-                fs=fs,
-                window_sec=end_window_sec,
-                bins=window_entropy_bins,
-                temperature=end_temp,
-                clip_z=end_clip_z,
-                clip_percentile=clip_percentile,
-            )
+            if full_entropy is None:
+                raise ValueError("`end` requires `full_entropy`.")
+            scores = compute_end_scores_from_entropy(full_entropy, labels)
         elif m == "fisher":
-            scores = compute_fisher_scores(
-                trials, labels, bins=entropy_bins, clip_percentile=clip_percentile
-            )
-            
+            if full_entropy is None:
+                raise ValueError("`fisher` requires `full_entropy`.")
+            scores = compute_fisher_scores_from_features(full_entropy, labels)
+        elif m == "end_weighted":
+            if weighted_stats is None:
+                raise ValueError("`end_weighted` requires `weighted_stats`.")
+            trial_delta, _, _ = weighted_stats
+            scores = compute_weighted_end_scores_from_stats(trial_delta, labels)
         elif m == "fisher_weighted":
-            if baselines is None or fs is None:
-                raise ValueError("`fisher_weighted` requires `baselines` and `fs`.")
-            scores = compute_fisher_scores(
-                trials,
+            if weighted_stats is None:
+                raise ValueError("`fisher_weighted` requires `weighted_stats`.")
+            trial_delta, trial_var, trial_weight = weighted_stats
+            scores = compute_weighted_fisher_scores_from_stats(
+                trial_delta,
+                trial_var,
+                trial_weight,
                 labels,
-                feature_fn=lambda tr: compute_weighted_baseline_delta_h(
-                    trials=tr,
-                    baselines=baselines,
-                    fs=fs,
-                    window_sec=end_window_sec,
-                    bins=window_entropy_bins,
-                    temperature=end_temp,
-                    clip_z=end_clip_z,
-                    clip_percentile=clip_percentile,
-                ),
+                use_within_trial_var=use_within_trial_var,
             )
-            
         else:
             raise ValueError(f"Unknown channel selector: {method}")
 
         results[m] = rank_channels(scores, channel_names=channel_names, top_k=top_k)
     return results
+
+
+def run_channel_selection(
+    trials: np.ndarray,
+    labels: np.ndarray,
+    selectors: Iterable[str] = ("en", "end", "end_weighted", "fisher", "fisher_weighted"),
+    baselines: Optional[np.ndarray] = None,
+    fs: Optional[float] = None,
+    channel_names: Optional[Sequence[str]] = None,
+    top_k: Optional[int] = None,
+    entropy_bins: int = 64,
+    window_entropy_bins: int = 16,
+    clip_percentile: Optional[float] = 1.0,
+    end_window_sec: float = 1.0,
+    end_temp: float = 1.0,
+    use_within_trial_var: bool = True,
+    end_weight_method: str = "tanh",
+    end_stride_sec: Optional[float] = None,
+) -> Dict[str, Dict]:
+    """
+    Run all requested dataset-agnostic channel selectors on training waveforms,
+    computing full-trial entropy once (for en/end/fisher) and window-weighted stats
+    once (for end_weighted/fisher_weighted).
+    """
+    selector_list = [m.lower() for m in selectors]
+    needs_full = any(m in ("en", "end", "fisher") for m in selector_list)
+    needs_weighted = any(m in ("end_weighted", "fisher_weighted") for m in selector_list)
+
+    full_entropy = (
+        shannon_entropy(trials, bins=entropy_bins, clip_percentile=clip_percentile)
+        if needs_full
+        else None
+    )
+
+    weighted_stats = None
+    if needs_weighted:
+        if baselines is None or fs is None:
+            raise ValueError("Weighted selectors require `baselines` and `fs`.")
+        weighted_stats = compute_weighted_baseline_stats(
+            trials=trials,
+            baselines=baselines,
+            fs=fs,
+            window_sec=end_window_sec,
+            bins=window_entropy_bins,
+            temperature=end_temp,
+            weight_method=end_weight_method,
+            clip_percentile=clip_percentile,
+            stride_sec=end_stride_sec,
+        )
+
+    return run_channel_selection_from_precomputed(
+        labels=labels,
+        selectors=selector_list,
+        full_entropy=full_entropy,
+        weighted_stats=weighted_stats,
+        channel_names=channel_names,
+        top_k=top_k,
+        use_within_trial_var=use_within_trial_var,
+    )
