@@ -144,16 +144,16 @@ class MobileNetV2Block(nn.Module):
     
 class LocalCNN(nn.Module):
     
-    def __init__(self, electrodes:int, out_channels:int = 32, drop_p:float=0.1, use_mob_block:bool=True, *args, **kwargs):
+    def __init__(self, electrodes:int, out_channels:int, drop_p:float=0.1, use_mob_block:bool=True, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.dim1 = 24
+        self.dim1 = out_channels
         self.dim2 = int(1.5*self.dim1)
         self.dim3 = 2*self.dim1
         self.cnn = nn.Sequential(
             
-            nn.Conv1d(in_channels=electrodes,out_channels=8*electrodes,kernel_size=17, groups=electrodes),
+            nn.Conv1d(in_channels=electrodes,out_channels=4*electrodes,kernel_size=33, groups=electrodes),
             nn.LeakyReLU(negative_slope=0.1,inplace=True),
-            nn.Conv1d(in_channels=8*electrodes, out_channels=self.dim1,kernel_size=1),
+            nn.Conv1d(in_channels=4*electrodes, out_channels=self.dim1,kernel_size=1),
             MobileNetV2Block(self.dim1, 5)if use_mob_block else nn.Identity(),
             
             RMSTransposeNorm(self.dim1),
@@ -265,11 +265,12 @@ class GumbelChannelSelector(nn.Module):
         self.tau = max(float(tau), 1e-4)
 
     def anneal_temperature(self, epoch: int, total_epochs: int) -> float:
-        """Exponential decay from tau_start -> tau_end across [0, total_epochs - 1]."""
+        """Exponentially decay tau to tau_end over the first half of training."""
         if total_epochs <= 1:
             self.tau = self.tau_end
         else:
-            frac = min(max(epoch / float(total_epochs - 1), 0.0), 1.0)
+            decay_epochs = max((total_epochs + 1) // 2, 2)
+            frac = min(max(epoch / float(decay_epochs - 1), 0.0), 1.0)
             self.tau = self.tau_start * ((self.tau_end / self.tau_start) ** frac)
         return self.tau
 

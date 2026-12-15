@@ -88,7 +88,7 @@ def _find_dat_dir(root: Path) -> Optional[Path]:
     candidates = [
         root,
         root / "data_preprocessed_python",
-        root / "deap-dataset" / "data_preprocessed_python",
+        root / "deap" / "data_preprocessed_python",
     ]
     for cand in candidates:
         if cand.is_dir() and all((cand / f"s{i:02d}.dat").is_file() for i in range(1, N_SUBJECTS + 1)):
